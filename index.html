@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Orin Nano 藍牙控制</title>
+<style>
+  :root { --bg:#f3f4f2; --card:#ffffff; --ink:#1c2321; --sub:#5f6b67; --line:#d5dad7;
+          --on:#1f6fd6; --run:#1d7a4c; --stop:#b3352b; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#141817; --card:#1e2422; --ink:#eef2f0; --sub:#9daaa5; --line:#35403c;
+            --on:#3f8bee; --run:#24875a; --stop:#c4453a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; min-height:100dvh; background:var(--bg); color:var(--ink);
+         font-family:-apple-system, "PingFang TC", "Noto Sans TC", sans-serif;
+         display:flex; flex-direction:column; align-items:center; justify-content:center;
+         gap:28px; padding:24px 20px calc(24px + env(safe-area-inset-bottom)); }
+  button { font:inherit; color:inherit; border:0; cursor:pointer; touch-action:manipulation;
+           -webkit-tap-highlight-color:transparent; }
+  button:focus-visible { outline:3px solid var(--on); outline-offset:3px; }
+  #bt { width:132px; height:132px; border-radius:32px; background:var(--card);
+        border:2px solid var(--line); color:var(--sub); display:grid; place-items:center; }
+  #bt svg { width:64px; height:64px; }
+  #bt.on { background:var(--on); border-color:var(--on); color:#fff; }
+  #bt.busy { animation:blink 1s ease-in-out infinite; }
+  @keyframes blink { 50% { opacity:.45; } }
+  @media (prefers-reduced-motion: reduce) { #bt.busy { animation:none; opacity:.6; } }
+  .text { text-align:center; }
+  #conn { font-size:24px; font-weight:600; }
+  #prog { margin-top:6px; font-size:17px; color:var(--sub); min-height:1.5em; }
+  .btns { width:100%; max-width:380px; display:grid; gap:14px; }
+  .btns button { height:76px; border-radius:18px; font-size:22px; font-weight:600; color:#fff; }
+  #run:not(:disabled) { background:var(--run); }
+  #stop:not(:disabled) { background:var(--stop); }
+  .btns button:disabled { background:var(--card); color:var(--sub);
+                          box-shadow:inset 0 0 0 2px var(--line); cursor:default; }
+  .btns button:not(:disabled):active { filter:brightness(.85); }
+  #msg { max-width:380px; min-height:3em; text-align:center; font-size:15px; line-height:1.5; color:var(--stop); }
+  @media (prefers-color-scheme: dark) { #msg { color:#f08f86; } }
+</style>
+</head>
+<body>
+
+<button id="bt" aria-label="連接或中斷藍牙" aria-pressed="false">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M6.5 7l11 10L12 22V2l5.5 5-11 10"/>
+  </svg>
+</button>
+
+<div class="text" role="status">
+  <div id="conn">未連接</div>
+  <div id="prog">點上方圖示連接</div>
+</div>
+
+<div class="btns">
+  <button id="run" disabled>執行 main.py</button>
+  <button id="stop" disabled>停止（Ctrl+C）</button>
+</div>
+
+<div id="msg" role="alert"></div>
+
+<script>
+// UUID 要跟 ble_server.py 一致
+const SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e";
+const RX_UUID      = "6e400002-b5a3-f393-e0a9-e50e24dcca9e";   // 手機 → Jetson
+const TX_UUID      = "6e400003-b5a3-f393-e0a9-e50e24dcca9e";   // Jetson → 手機
+
+const $ = id => document.getElementById(id);
+let device = null, rx = null;
+let state = "off";        // off / busy / on
+let prog = "";            // Jetson 回報的狀態
+let sending = false;
+
+function progText(s) {
+  if (s === "IDLE")     return "main.py 尚未執行";
+  if (s === "RUNNING")  return "main.py 執行中";
+  if (s === "STOPPING") return "已送出 Ctrl+C，等待結束";
+  if (s === "ERROR NOFILE") return "Jetson 上找不到 main.py";
+  if (s === "ERROR START")  return "main.py 啟動失敗";
+  if (s.startsWith("EXIT")) {
+    const code = Number(s.split(" ")[1]);
+    if (code === 0) return "main.py 已正常結束";
+    if (code === -2 || code === 130) return "main.py 已由 Ctrl+C 停止";
+    return "main.py 異常結束（代碼 " + code + "）";
+  }
+  return s;
+}
+
+function draw() {
+  $("bt").className = state === "on" ? "on" : state === "busy" ? "busy" : "";
+  $("bt").setAttribute("aria-pressed", state === "on");
+  $("conn").textContent = { off:"未連接", busy:"連接中…", on:"已連接" }[state];
+  $("prog").textContent = state === "on" ? progText(prog) : state === "off" ? "點上方圖示連接" : "";
+  const running = prog === "RUNNING" || prog === "STOPPING";
+  $("run").disabled  = state !== "on" || sending || running;
+  $("stop").disabled = state !== "on" || sending;      // 連著就一定能按，不看狀態
+}
+
+function setProg(dataView) {
+  prog = new TextDecoder().decode(dataView);
+  draw();
+}
+
+function onLost() {
+  rx = null; prog = ""; state = "off"; sending = false;
+  draw();
+}
+
+async function connect() {
+  $("msg").textContent = "";
+  if (!navigator.bluetooth) {
+    $("msg").textContent = "這個瀏覽器不支援網頁藍牙。iPhone 請用 Bluefy 開啟，Android 請用 Chrome。";
+    return;
+  }
+  state = "busy"; draw();
+  try {
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+    device.addEventListener("gattserverdisconnected", onLost);
+    const server  = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    rx = await service.getCharacteristic(RX_UUID);
+    const tx = await service.getCharacteristic(TX_UUID);
+    tx.addEventListener("characteristicvaluechanged", e => setProg(e.target.value));
+    await tx.startNotifications();
+    const now = await tx.readValue();
+    state = "on";
+    setProg(now);
+  } catch (e) {
+    if (device && device.gatt && device.gatt.connected) device.gatt.disconnect();
+    onLost();
+    // 使用者自己按取消就不顯示錯誤
+    if (e.name !== "NotFoundError") $("msg").textContent = "連接失敗：" + (e.message || e);
+  }
+}
+
+async function send(cmd) {
+  if (!rx) return;
+  $("msg").textContent = "";
+  sending = true; draw();
+  try {
+    const data = new TextEncoder().encode(cmd);
+    if (rx.writeValueWithResponse) await rx.writeValueWithResponse(data);
+    else await rx.writeValue(data);
+  } catch (e) {
+    $("msg").textContent = "指令沒有送出：" + (e.message || e);
+  }
+  sending = false; draw();
+}
+
+$("bt").onclick = () => {
+  if (state === "off") connect();
+  else if (state === "on") { device.gatt.disconnect(); onLost(); }
+};
+$("run").onclick  = () => send("RUN");
+$("stop").onclick = () => send("STOP");
+draw();
+</script>
+</body>
+</html>
